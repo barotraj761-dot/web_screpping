@@ -1,4 +1,15 @@
-E: Unable to locate package %%writefile
-E: Unable to locate package packages.txt
-E: Couldn't find any package by glob 'packages.txt'
-E: Couldn't find any package by regex 'packages.txt'
+libnss3
+libnspr4
+libatk1.0-0
+libatk-bridge2.0-0
+libcups2
+libdrm2
+libxkbcommon0
+libxcomposite1
+libxdamage1
+libxfixes3
+libxrandr2
+libgbm1
+libasound2
+libpango-1.0-0
+libcairo2
