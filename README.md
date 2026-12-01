@@ -1,4 +1,3 @@
-%%writefile README.md
 # 🌐 Smart Dynamic Web Scraper
 
 An interactive AI-styled dynamic web scraping application built with **Streamlit**, **Playwright**, and **Pandas**.
