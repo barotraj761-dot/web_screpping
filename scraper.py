@@ -1,4 +1,4 @@
-%%writefile scraper.py
+# %%writefile scraper.py
 import sys
 import time
 import asyncio
