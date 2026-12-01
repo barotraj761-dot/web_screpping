@@ -1,0 +1,7 @@
+%%writefile requirements.txt
+streamlit
+playwright
+pandas
+lxml
+html5lib
+beautifulsoup4
