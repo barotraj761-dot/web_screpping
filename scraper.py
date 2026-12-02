@@ -1,41 +1,104 @@
+%%writefile scraper.py
 import sys
-import time
 import asyncio
-import io
+import re
+import traceback
+from io import StringIO
 import pandas as pd
+import requests
+from bs4 import BeautifulSoup
 import streamlit as st
 from playwright.async_api import async_playwright
 
-# Windows par Playwright + Asyncio subprocess error fix karne ke liye
-if sys.platform.startswith("win"):
+# Windows par Playwright + Streamlit asyncio fix
+if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-st.set_page_config(
-    page_title="Dynamic AI Web Scraper",
-    page_icon="🌐",
-    layout="wide"
-)
-
-async def typewriter_log(logs: list, new_msg: str, placeholder, speed: float = 0.015):
-    """AI-style character-by-character typing effect for live logs."""
-    current = ""
-    for ch in new_msg:
-        current += ch
-        rendered = "\n".join(f"- {line}" for line in logs + [current + " ▌"])
-        placeholder.markdown(rendered)
-        await asyncio.sleep(speed)
-    logs.append(new_msg)
-    placeholder.markdown("\n".join(f"- {line}" for line in logs))
+st.set_page_config(page_title="Dynamic AI Web Scraper", page_icon="🌐", layout="wide")
 
 
-async def smart_dynamic_scraper(url: str, scroll_count: int, log_placeholder):
+# ---------------------------------------------------------
+# 1. STATIC SCRAPER (Requests + BeautifulSoup + read_html)
+# ---------------------------------------------------------
+def static_fallback_scraper(url: str):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    resp = requests.get(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    html = resp.text
+    soup = BeautifulSoup(html, "lxml")
+    title = soup.title.string.strip() if soup.title and soup.title.string else url
+
+    try:
+        tables_list = pd.read_html(StringIO(html))
+    except ValueError:
+        tables_list = []
+
+    items_list = extract_dynamic_items(soup)
+    return title, None, tables_list, items_list
+
+
+# ---------------------------------------------------------
+# 2. SMART PATTERN & CARD EXTRACTOR
+# ---------------------------------------------------------
+def extract_dynamic_items(soup: BeautifulSoup):
+    for tag in soup(["script", "style", "noscript", "svg", "header", "footer", "nav"]):
+        tag.decompose()
+
+    items = []
+    seen = set()
+
+    candidates = soup.find_all(["div", "li", "article", "tr"], limit=2500)
+    for el in candidates:
+        if el.find(["div", "article"]) and len(el.find_all(["div", "article"])) > 6:
+            continue
+
+        lines = [line.strip() for line in el.get_text("\n", strip=True).split("\n") if line.strip()]
+        if 2 <= len(lines) <= 10:
+            primary = lines[0]
+            if len(primary) < 4 or primary in seen:
+                continue
+            seen.add(primary)
+
+            price_match = next((l for l in lines if re.search(r"(₹|\$|€|£|Rs\.?)\s?[\d,]+", l)), "")
+            rating_match = next((l for l in lines if re.search(r"\b[1-5]\.\d\b", l)), "")
+            sub_1 = price_match if price_match else (lines[1] if len(lines) > 1 else "")
+            sub_2 = rating_match if rating_match else (" | ".join(lines[2:5]) if len(lines) > 2 else "")
+
+            link_tag = el.find("a", href=True)
+            link = link_tag["href"] if link_tag else ""
+
+            items.append({
+                "Primary_Content": primary[:200],
+                "Sub_Info_1": sub_1[:150],
+                "Sub_Info_2": sub_2[:250],
+                "Link": link,
+            })
+
+    return items
+
+
+# ---------------------------------------------------------
+# 3. SMART DYNAMIC SCRAPER (Playwright + Anti-Timeout Fix)
+# ---------------------------------------------------------
+async def smart_dynamic_scraper(url: str, scroll_count: int, live_log):
     logs = []
 
-    await typewriter_log(logs, "🚀 Initializing AI headless Chromium engine...", log_placeholder)
+    def log(msg):
+        logs.append(f"- {msg}")
+        live_log.markdown("\n".join(logs))
+
+    log("🚀 Initializing AI headless Chromium engine...")
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
-            args=["--disable-http2", "--disable-blink-features=AutomationControlled"]
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
         )
         context = await browser.new_context(
             viewport={"width": 1366, "height": 768},
@@ -44,186 +107,134 @@ async def smart_dynamic_scraper(url: str, scroll_count: int, log_placeholder):
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
-            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"}
         )
         page = await context.new_page()
 
-        await typewriter_log(logs, f"🌐 Connecting to {url} ...", log_placeholder)
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        log(f"🌐 Connecting to {url} ...")
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(2000)
 
-        await typewriter_log(logs, "🧹 Cleaning ads, popups, and overlay clutter...", log_placeholder)
+        log("🧹 Cleaning ads, popups, and overlay clutter...")
         await page.evaluate("""
             () => {
-                const junkSelectors = [
-                    'iframe', 'ins.adsbygoogle', '[id*="ad-"]', '[class*="ad-"]',
-                    '[class*="ads"]', '[class*="popup"]', '[class*="cookie"]', '[class*="modal"]'
+                const selectors = [
+                    '[class*="popup"]', '[class*="modal"]', '[class*="cookie"]',
+                    '[class*="banner"]', '[id*="popup"]', '[id*="modal"]',
+                    'iframe[src*="ads"]', '[class*="overlay"]'
                 ];
-                junkSelectors.forEach(sel => {
+                selectors.forEach(sel => {
                     document.querySelectorAll(sel).forEach(el => {
-                        if (el.offsetHeight < 500) el.remove();
+                        if (el.innerText.length < 400) el.remove();
                     });
                 });
             }
         """)
 
-        for i in range(scroll_count):
-            await typewriter_log(
-                logs,
-                f"📜 Scanning & scrolling dynamic feed ({i + 1}/{scroll_count})...",
-                log_placeholder,
-                speed=0.012
-            )
-            await page.evaluate("window.scrollBy(0, window.innerHeight)")
-            await page.wait_for_timeout(1100)
+        for i in range(1, scroll_count + 1):
+            log(f"📜 Scanning & scrolling dynamic feed ({i}/{scroll_count})...")
+            await page.evaluate("window.scrollBy(0, window.innerHeight * 1.2)")
+            await page.wait_for_timeout(1200)
 
         await page.evaluate("window.scrollTo(0, 0)")
-        await page.wait_for_timeout(600)
+        await page.wait_for_timeout(500)
 
-        title = await page.title() or "Scraped Webpage"
-        await typewriter_log(logs, "📸 Capturing clean HD webpage snapshot...", log_placeholder)
-        img_bytes = await page.screenshot(full_page=True)
-
-        await typewriter_log(logs, "🧠 Parsing DOM patterns & generating structured table...", log_placeholder)
-        html_content = await page.content()
-
-        # 1. HTML Tables extract karna
-        tables_list = []
+        log("📸 Capturing clean HD webpage snapshot...")
         try:
-            raw_tables = pd.read_html(io.StringIO(html_content))
-            for df in raw_tables:
-                if not df.empty and len(df.columns) > 1:
-                    tables_list.append(df.dropna(how="all"))
-        except ValueError:
-            pass
+            img_bytes = await page.screenshot(
+                full_page=False,
+                animations="disabled",
+                timeout=15000,
+            )
+        except Exception:
+            img_bytes = None
+            log("⚠️ Snapshot skipped (heavy page animations), continuing data extraction...")
 
-        # 2. Smart Auto-Pattern Detector
-        items_list = await page.evaluate("""
-            () => {
-                const groups = {};
-                const allEls = document.querySelectorAll('div, li, article, section, tr');
-
-                allEls.forEach(el => {
-                    if (['NAV', 'HEADER', 'FOOTER', 'SCRIPT', 'STYLE'].includes(el.tagName)) return;
-                    const text = el.innerText ? el.innerText.trim() : "";
-                    const lines = text.split('\\n').map(l => l.trim()).filter(Boolean);
-
-                    if (lines.length >= 2 && lines.length <= 15 && text.length >= 20 && text.length <= 1000) {
-                        const cls = (typeof el.className === 'string' && el.className.trim())
-                            ? el.tagName + '.' + el.className.trim().split(/\\s+/).sort().join('.')
-                            : el.tagName + '_parent_' + (el.parentElement ? el.parentElement.tagName : '');
-
-                        if (!groups[cls]) groups[cls] = [];
-                        groups[cls].push({ el, lines });
-                    }
-                });
-
-                let bestGroup = [];
-                for (const key in groups) {
-                    if (groups[key].length > bestGroup.length && groups[key].length >= 3) {
-                        bestGroup = groups[key];
-                    }
-                }
-
-                if (bestGroup.length === 0) {
-                    for (const key in groups) {
-                        bestGroup = bestGroup.concat(groups[key]);
-                    }
-                }
-
-                return bestGroup.slice(0, 200).map((item, idx) => {
-                    const linkEl = item.el.querySelector('a');
-                    return {
-                        "Sr_No": idx + 1,
-                        "Primary_Content": item.lines[0],
-                        "Sub_Info_1": item.lines[1] || "",
-                        "Sub_Info_2": item.lines.slice(2).join(' | '),
-                        "Link": linkEl ? linkEl.href : ""
-                    };
-                });
-            }
-        """)
-
+        title = await page.title()
+        html = await page.content()
         await browser.close()
-        await typewriter_log(logs, "✅ Extraction complete! Rendering structured output...", log_placeholder)
-        return title, img_bytes, tables_list, items_list
+
+    try:
+        tables_list = pd.read_html(StringIO(html))
+    except ValueError:
+        tables_list = []
+
+    soup = BeautifulSoup(html, "lxml")
+    items_list = extract_dynamic_items(soup)
+
+    return title, img_bytes, tables_list, items_list
 
 
-def stream_dataframe(df: pd.DataFrame, height: int = 520):
-    """AI generation ki tarah rows ko gradually stream karke table render karta hai."""
-    status_line = st.empty()
-    table_slot = st.empty()
-    total = len(df)
-    step = max(1, total // 12)  # ~12 smooth steps mein poori table generate hogi
-
-    for end_idx in range(step, total + step, step):
-        current_slice = df.iloc[: min(end_idx, total)]
-        status_line.markdown(f"✨ *Generating rows: **{len(current_slice)} / {total}**...*")
-        table_slot.dataframe(current_slice, width="stretch", height=height)
-        time.sleep(0.08)
-
-    status_line.markdown(f"**Extracted Structured Table (Total Rows: {total})**")
-
-
-# --- Streamlit UI ---
-st.title("🌐 Smart Dynamic Web Scraper")
-st.caption("Rendered Ad-Free Preview + Automatic Table & Dynamic Pattern Extraction")
+# ---------------------------------------------------------
+# 4. STREAMLIT UI & SESSION STATE
+# ---------------------------------------------------------
+if "scrape_result" not in st.session_state:
+    st.session_state.scrape_result = None
 
 with st.sidebar:
     st.header("⚙️ Scraper Settings")
-    url = st.text_input("Target Website URL", placeholder="https://quotes.toscrape.com/scroll")
-    scroll_count = st.slider("Scroll Count (for lazy-loaded pages)", min_value=1, max_value=10, value=5)
-    run_btn = st.button("🚀 Start Scraping", type="primary", width="stretch")
+    url_input = st.text_input(
+        "Target Website URL",
+        value="https://quotes.toscrape.com/js/",
+    )
+    scroll_count = st.slider("Scroll Count (for lazy-loaded pages)", 1, 10, 3)
+    mode = st.radio(
+        "Scraping Mode",
+        ["Dynamic Only (Playwright)", "Auto (Dynamic + Static Fallback)", "Static Only (Fast)"],
+    )
+    start_btn = st.button("🚀 Start Scraping", type="primary", width="stretch")
 
-if "scrape_result" not in st.session_state:
-    st.session_state.scrape_result = None
-if "animate_once" not in st.session_state:
-    st.session_state.animate_once = False
+st.title("🌐 Smart Dynamic Web Scraper")
+st.caption("Rendered Ad-Free Preview + Automatic Table & Dynamic Pattern Extraction")
 
-if run_btn:
-    if not url.strip():
-        st.warning("⚠️ Please enter a valid URL first.")
-    else:
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url.strip()
+if start_btn and url_input.strip():
+    url = url_input.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
 
-        with st.status("⏳ AI Scraper running...", expanded=True) as status_box:
-            live_log = st.empty()
-            try:
-                title, img_bytes, tables_list, items_list = asyncio.run(
-                    smart_dynamic_scraper(url, scroll_count, live_log)
-                )
-                st.session_state.scrape_result = {
-                    "title": title,
-                    "img_bytes": img_bytes,
-                    "tables_list": tables_list,
-                    "items_list": items_list,
-                }
-                st.session_state.animate_once = True
-                status_box.update(label=f"✅ Completed: {title}", state="complete", expanded=False)
-            except Exception as e:
-                st.session_state.scrape_result = None
-                status_box.update(label="❌ Scraping Failed", state="error")
-                st.error(f"Error Details: {repr(e)}")
+    with st.status("⏳ AI Scraper running...", expanded=True) as status_box:
+        live_log = st.empty()
+        try:
+            if mode == "Static Only (Fast)":
+                live_log.markdown("- ⚡ Running fast static HTML scraper...")
+                title, img_bytes, tables_list, items_list = static_fallback_scraper(url)
+            else:
+                try:
+                    title, img_bytes, tables_list, items_list = asyncio.run(
+                        smart_dynamic_scraper(url, scroll_count, live_log)
+                    )
+                except Exception as dyn_err:
+                    if mode == "Auto (Dynamic + Static Fallback)":
+                        live_log.markdown(
+                            f"- ⚠️ Dynamic mode issue (`{type(dyn_err).__name__}`), switching to Static Fallback..."
+                        )
+                        title, img_bytes, tables_list, items_list = static_fallback_scraper(url)
+                    else:
+                        raise dyn_err
 
-# 2 Separate Views (Page 1: Extracted Data | Page 2: Rendered Webpage)
+            st.session_state.scrape_result = {
+                "title": title,
+                "img_bytes": img_bytes,
+                "tables_list": tables_list,
+                "items_list": items_list,
+            }
+            status_box.update(label=f"✅ Completed: {title}", state="complete", expanded=False)
+
+        except Exception as e:
+            st.session_state.scrape_result = None
+            status_box.update(label="❌ Scraping Failed", state="error")
+            st.error(f"Error Details: {repr(e)}")
+            st.code(traceback.format_exc(), language="python")
+
 if st.session_state.scrape_result:
     res = st.session_state.scrape_result
-    should_animate = st.session_state.animate_once
-    st.session_state.animate_once = False  # Tab switch ya download par repeat animation rokne ke liye
-
     tab1, tab2 = st.tabs(["📊 Extracted Dynamic Data", "🖥️ Rendered Webpage (Ad-Free)"])
 
     with tab1:
         st.subheader(f"📊 Extracted Dynamic Data — {res['title']}")
         if res["tables_list"]:
             for idx, df in enumerate(res["tables_list"]):
-                st.markdown(f"**Table {idx + 1}**")
-                if should_animate and idx == 0:
-                    stream_dataframe(df, height=500)
-                else:
-                    st.markdown(f"*Rows: {len(df)}*")
-                    st.dataframe(df, width="stretch", height=500)
+                st.markdown(f"**Table {idx + 1}** *(Rows: {len(df)})*")
+                st.dataframe(df, width="stretch", height=450)
                 st.download_button(
                     f"⬇️ Download Table {idx + 1} (CSV)",
                     df.to_csv(index=False).encode("utf-8"),
@@ -235,11 +246,8 @@ if st.session_state.scrape_result:
             df_items = pd.DataFrame(res["items_list"]).drop_duplicates(
                 subset=["Primary_Content", "Sub_Info_1"]
             )
-            if should_animate:
-                stream_dataframe(df_items, height=520)
-            else:
-                st.markdown(f"**Extracted Structured Table (Total Rows: {len(df_items)})**")
-                st.dataframe(df_items, width="stretch", height=520)
+            st.markdown(f"**Extracted Structured Table (Total Rows: {len(df_items)})**")
+            st.dataframe(df_items, width="stretch", height=520)
             st.download_button(
                 "⬇️ Download Scraped Table (CSV)",
                 df_items.to_csv(index=False).encode("utf-8"),
@@ -252,4 +260,7 @@ if st.session_state.scrape_result:
 
     with tab2:
         st.subheader(f"🖥️ Rendered Webpage (Ad-Free) — {res['title']}")
-        st.image(res["img_bytes"], caption=res["title"], width="stretch")
+        if res["img_bytes"]:
+            st.image(res["img_bytes"], caption=res["title"], width="stretch")
+        else:
+            st.info("Snapshot available nahi hai, lekin Tab 1 me data extract ho gaya hai.")
