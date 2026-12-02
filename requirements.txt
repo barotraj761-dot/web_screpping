@@ -1,6 +1,6 @@
 streamlit
 playwright
 pandas
-lxml
-html5lib
 beautifulsoup4
+lxml
+requests
